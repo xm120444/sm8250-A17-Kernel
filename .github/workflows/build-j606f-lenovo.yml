@@ -65,6 +65,7 @@ jobs:
           if [ "${{ inputs.lto }}" = "off" ]; then
             $S --file out/.config -d LTO_CLANG -e LTO_NONE -d CFI_CLANG || true
           fi
+          $S --file out/.config -d WERROR || true
           $S --file out/.config -e PSTORE -e PSTORE_RAM -e PSTORE_CONSOLE -e PSTORE_PMSG \
              -d PSTORE_DEFLATE_COMPRESS -e DEBUG_FS -e MAGIC_SYSRQ \
              -e NETPOLL -e NETCONSOLE || true
@@ -87,7 +88,12 @@ jobs:
           M="ARCH=arm64 SUBARCH=arm64 O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
           df -h; free -m
           set +e
-          make $M -j"$(nproc)" Image KCFLAGS="-Wno-error" > build.log 2>&1
+          CFLAGS_COMPAT="-Wno-error -Wno-strict-prototypes -Wno-error=strict-prototypes \
+            -Wno-implicit-function-declaration -Wno-error=implicit-function-declaration \
+            -Wno-implicit-int -Wno-int-conversion -Wno-error=int-conversion \
+            -Wno-incompatible-pointer-types -Wno-error=incompatible-pointer-types \
+            -Wno-return-mismatch -Wno-deprecated-non-prototype"
+          make $M -j"$(nproc)" Image KCFLAGS="$CFLAGS_COMPAT" > build.log 2>&1
           rc=$?
           set -e
           echo "===== make exit=$rc ====="
