@@ -1,0 +1,97 @@
+name: Build J606F bengal Capture Kernel
+
+# 目的：不是"让 A17 开机"，而是编一颗【带崩溃捕获能力】的 4.19.325 bengal 内核。
+# 依据：LineageOS fxtec 树的 lineage-23.2 与 lineage-24.0 完全一致（0 commit 差异），
+#       所以"换 A17 内核"这条路本身不存在差异；A17 起不来的原因必须在设备上抓日志才能定位。
+# 本内核开启 PSTORE_RAM + PSTORE_CONSOLE + MAGIC_SYSRQ + NETCONSOLE，
+# 刷入后跑一次 A17，崩溃现场的 console 日志会留在 /sys/fs/pstore。
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_lto:
+        description: 'LTO (off = 更快更稳，推荐)'
+        required: true
+        default: 'off'
+        type: choice
+        options: [off, on]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: j606f / bengal / capture
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+
+    steps:
+      - name: Checkout kernel (LineageOS 4.19.325)
+        uses: actions/checkout@v4
+        with:
+          repository: LineageOS/android_kernel_fxtec_sm6115
+          ref: lineage-24.0
+          fetch-depth: 1
+          path: kernel
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bison flex zip bc cpio libssl-dev \
+            python-is-python3 gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Setup ZyC-Clang 22
+        run: |
+          mkdir -p "$HOME/ZyC-clang" && cd "$HOME/ZyC-clang"
+          wget -q https://github.com/ZyCromerZ/Clang/releases/download/22.0.0git-20250924-release/Clang-22.0.0git-20250924.tar.gz
+          tar -zxf Clang-22.0.0git-20250924.tar.gz
+          "$HOME/ZyC-clang/bin/clang" --version | head -2
+
+      - name: Configure
+        working-directory: kernel
+        run: |
+          set -e
+          export PATH="$HOME/ZyC-clang/bin:$PATH"
+          M="ARCH=arm64 SUBARCH=arm64 O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
+          make $M vendor/bengal-perf_defconfig
+          S=./scripts/config
+          if [ "${{ inputs.enable_lto }}" = "off" ]; then
+            $S --file out/.config -d LTO_CLANG -e LTO_NONE -d CFI_CLANG || true
+          fi
+          # 崩溃捕获
+          $S --file out/.config -e PSTORE -e PSTORE_RAM -e PSTORE_CONSOLE -e PSTORE_PMSG \
+             -d PSTORE_DEFLATE_COMPRESS -e DEBUG_FS -e MAGIC_SYSRQ \
+             -e NETPOLL -e NETCONSOLE || true
+          # A16/A17 framework essentials（只做显式化，全部本来就有）
+          for c in ANDROID ANDROID_BINDER_IPC ANDROID_BINDERFS ANDROID_VENDOR_HOOKS \
+                   BPF_SYSCALL BPF_JIT CGROUP_BPF BPF_LSM SECCOMP PSI MEMFD_CREATE; do
+            $S --file out/.config -e $c || true
+          done
+          make $M olddefconfig
+          echo '===== effective config ====='
+          grep -E '^CONFIG_(LTO_CLANG|LTO_NONE|CFI_CLANG|PSTORE|PSTORE_RAM|PSTORE_CONSOLE|PSTORE_PMSG|DEBUG_FS|MAGIC_SYSRQ|NETPOLL|NETCONSOLE|ANDROID_BINDERFS|ANDROID_VENDOR_HOOKS|BPF_SYSCALL|BPF_JIT|CGROUP_BPF|BPF_LSM|SECCOMP|PSI|MEMFD_CREATE)=' out/.config || true
+
+      - name: Build Image
+        working-directory: kernel
+        run: |
+          set -e
+          export PATH="$HOME/ZyC-clang/bin:$PATH"
+          M="ARCH=arm64 SUBARCH=arm64 O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
+          make $M -j"$(nproc)" Image KCFLAGS="-Wno-error"
+          test -s out/arch/arm64/boot/Image
+          ls -lh out/arch/arm64/boot/Image
+          strings out/arch/arm64/boot/Image | grep -m1 'Linux version' || true
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: j606f-capture-${{ github.run_number }}
+          path: |
+            kernel/out/arch/arm64/boot/Image
+            kernel/out/.config
+            kernel/out/System.map
