@@ -1,0 +1,101 @@
+name: Build J606F Kernel lenovo tree
+
+# 正确的树：pablocpas/android_kernel_lenovo_sm6115 @ j606f-4.19.325（联想小新 Pad 2020 专用）
+# 配置：vendor/bengal-perf_defconfig + vendor/ext_config/j606f.config
+#   j606f.config 带 HIMAX 触摸 / SGM37604 背光 / TPS65132 偏压 / MM8013 电池，缺了会卡 logo
+# 目的：仍带崩溃捕获（PSTORE_RAM/CONSOLE），用于 A17 定位
+
+on:
+  workflow_dispatch:
+    inputs:
+      lto:
+        description: 'LTO/CFI（off = 更快更稳，推荐）'
+        required: true
+        default: 'off'
+        type: choice
+        options: [off, on]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: j606f / lenovo-tree / capture
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+
+    steps:
+      - name: Checkout J606F kernel
+        uses: actions/checkout@v4
+        with:
+          repository: pablocpas/android_kernel_lenovo_sm6115
+          ref: j606f-4.19.325
+          fetch-depth: 1
+          path: kernel
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bison flex zip bc cpio libssl-dev \
+            python-is-python3 gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Setup ZyC-Clang 22
+        run: |
+          mkdir -p "$HOME/ZyC-clang" && cd "$HOME/ZyC-clang"
+          wget -q https://github.com/ZyCromerZ/Clang/releases/download/22.0.0git-20250924-release/Clang-22.0.0git-20250924.tar.gz
+          tar -zxf Clang-22.0.0git-20250924.tar.gz
+          "$HOME/ZyC-clang/bin/clang" --version | head -2
+
+      - name: Configure (bengal-perf + j606f fragment)
+        working-directory: kernel
+        run: |
+          set -e
+          export PATH="$HOME/ZyC-clang/bin:$PATH"
+          M="ARCH=arm64 SUBARCH=arm64 O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
+          make $M vendor/bengal-perf_defconfig
+          echo "===== merging j606f.config ====="
+          ARCH=arm64 scripts/kconfig/merge_config.sh -m -O out out/.config \
+            arch/arm64/configs/vendor/ext_config/j606f.config || true
+          S=./scripts/config
+          if [ "${{ inputs.lto }}" = "off" ]; then
+            $S --file out/.config -d LTO_CLANG -e LTO_NONE -d CFI_CLANG || true
+          fi
+          $S --file out/.config -e PSTORE -e PSTORE_RAM -e PSTORE_CONSOLE -e PSTORE_PMSG \
+             -d PSTORE_DEFLATE_COMPRESS -e DEBUG_FS -e MAGIC_SYSRQ \
+             -e NETPOLL -e NETCONSOLE || true
+          make $M olddefconfig
+          echo "===== board-critical check ====="
+          fail=0
+          for c in CONFIG_LENOVO CONFIG_TOUCHSCREEN_HIMAX_IC_HX83102 CONFIG_TOUCHSCREEN_HIMAX_COMMON \
+                   CONFIG_BACKLIGHT_SGM37604 CONFIG_LCD_BIAS_TPS65132 CONFIG_MM8013_FG \
+                   CONFIG_PSTORE_RAM CONFIG_PSTORE_CONSOLE CONFIG_ANDROID_BINDERFS CONFIG_BPF_LSM CONFIG_PSI; do
+            if grep -q "^$c=y" out/.config; then echo "  OK   $c"; else echo "  MISS $c"; fail=1; fi
+          done
+          echo "===== toolchain config ====="
+          grep -E '^CONFIG_(LTO_CLANG|LTO_NONE|CFI_CLANG|CFI_PERMISSIVE)=' out/.config || true
+          if [ $fail -ne 0 ]; then echo "board config incomplete"; exit 1; fi
+
+      - name: Build Image
+        working-directory: kernel
+        run: |
+          set -e
+          export PATH="$HOME/ZyC-clang/bin:$PATH"
+          M="ARCH=arm64 SUBARCH=arm64 O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
+          make $M -j"$(nproc)" Image KCFLAGS="-Wno-error"
+          test -s out/arch/arm64/boot/Image
+          ls -lh out/arch/arm64/boot/Image
+          strings out/arch/arm64/boot/Image | grep -m1 'Linux version' || true
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: j606f-lenovo-${{ github.run_number }}
+          path: |
+            kernel/out/arch/arm64/boot/Image
+            kernel/out/System.map
+
