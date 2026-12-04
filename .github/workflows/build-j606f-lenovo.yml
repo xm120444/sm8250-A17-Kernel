@@ -83,19 +83,34 @@ jobs:
       - name: Build Image
         working-directory: kernel
         run: |
-          set -e
           export PATH="$HOME/ZyC-clang/bin:$PATH"
           M="ARCH=arm64 SUBARCH=arm64 O=out CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
-          make $M -j"$(nproc)" Image KCFLAGS="-Wno-error"
+          df -h; free -m
+          set +e
+          make $M -j"$(nproc)" Image KCFLAGS="-Wno-error" > build.log 2>&1
+          rc=$?
+          set -e
+          echo "===== make exit=$rc ====="
+          if [ $rc -ne 0 ]; then
+            echo "===== ERROR LINES ====="
+            grep -n -i -E "error|Error [0-9]|undefined reference|cannot find|No space|Killed|fatal" build.log | tail -80 || true
+            echo "===== TAIL 150 ====="
+            tail -150 build.log
+            exit $rc
+          fi
           test -s out/arch/arm64/boot/Image
           ls -lh out/arch/arm64/boot/Image
           strings out/arch/arm64/boot/Image | grep -m1 'Linux version' || true
 
       - name: Upload artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: j606f-lenovo-${{ github.run_number }}
+          name: j606f-lenovo-${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             kernel/out/arch/arm64/boot/Image
             kernel/out/System.map
+            kernel/out/.config
+            kernel/build.log
+          if-no-files-found: warn
 
